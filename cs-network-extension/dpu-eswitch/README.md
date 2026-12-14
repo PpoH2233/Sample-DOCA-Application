@@ -22,6 +22,11 @@ actionable stderr. `status` returns daemon/port output as JSON fields.
 - Shared VS6: p0 and host VF0 are separate **single-VID trunk6** members.
   Both physical links carry VID6; the internal router domain is untagged.
   Tenant cleanup never removes VS6 or either member.
+  The same p0/VF0 may also carry independently managed trunk memberships
+  (for example VS700/VID700), provided their allow-lists exclude VID6.
+  Single VIDs, ranges and two-interval lists are checked before any mutation;
+  access memberships, overlapping VID6 and incompatible VS6 settings remain
+  rejected. Guest VF access ownership remains exclusive.
 - Guest VID900–999 maps directly to matching VS/VR IDs and SW<vid> private
   gateway RIF. No network-ID hash fallback. Guest VFs are untagged access
   members; VF0 is reserved and cannot appear in `vf.pool`.
@@ -59,6 +64,16 @@ fence and keep the previous committed cache. Retry a valid full snapshot to
 recover; replacement temporarily interrupts traffic. Identical snapshots are
 compared with live policies/rules and avoid unnecessary hardware rewrites.
 New public RIFs start default-deny before the first firewall callback.
+
+After shutdown, CloudStack may replay firewall revokes even though the guest
+VR and VS have already been removed. With a validated network/VID identity,
+the wrapper verifies both are absent and acknowledges an empty snapshot, or
+a removal-only subset of its committed snapshot with unchanged default.
+It persists the reduced desired rules if the cache still exists, for a later
+restore; callbacks after destroy do not recreate cache/VID reservations.
+New/changed nonempty rules require restore first. Residual guest switches,
+identity conflicts, invalid snapshots and daemon/transport errors still fail;
+this is not a blanket suppression of `VR not found`.
 
 If first implementation fails before acquiring a VID, cleanup callbacks can
 acknowledge an already-empty DPU without guessing tenant identity. This requires

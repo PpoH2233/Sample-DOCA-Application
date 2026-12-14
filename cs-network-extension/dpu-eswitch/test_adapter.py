@@ -153,6 +153,44 @@ class AdapterTests(unittest.TestCase):
             self.call("ensure-infrastructure")
         self.assertNotIn("6", self.mock.state["switches"])
 
+    def test_shared_wan_coexists_with_other_trunk_vids(self):
+        self.mock.state["switches"]["700"] = {
+            "name": "VS700", "members": ["0:trunk/vlan=700", "1:trunk/vlan=700-710,800-899"]}
+        before = copy.deepcopy(self.mock.state["switches"]["700"])
+        self.call("ensure-infrastructure")
+        self.call("ensure-infrastructure")
+        self.assertEqual(self.mock.state["switches"]["700"], before)
+        self.assertEqual(self.mock.state["switches"]["6"]["members"],
+                         ["0:trunk/vlan=6", "1:trunk/vlan=6"])
+        self.public()
+        self.call("destroy-network")
+        self.assertEqual(self.mock.state["switches"]["700"], before)
+
+    def test_wan_conflicts_rejected_before_any_mutation(self):
+        for member in ("1:access", "1:access/vlan=700", "1:trunk/vlan=6",
+                       "1:trunk/vlan=5-7", "1:trunk/vlan=700-710,6",
+                       "1:trunk/vlan=700,800-4095", "1:trunk/vlan=700,bad"):
+            with self.subTest(member=member):
+                self.mock.state["switches"] = {"700": {"name": "VS700", "members": [member]}}
+                before = copy.deepcopy(self.mock.state["switches"])
+                with self.assertRaises(Error):
+                    self.call("ensure-infrastructure")
+                self.assertEqual(self.mock.state["switches"], before)
+
+    def test_wan_existing_membership_does_not_hide_conflict(self):
+        self.call("ensure-infrastructure")
+        self.mock.state["switches"]["700"] = {"name": "conflict", "members": ["1:trunk/vlan=6"]}
+        with self.assertRaises(Error):
+            Adapter(self.payload, self.mock).attach(6, 1, True)
+        with self.assertRaises(Error):
+            self.call("ensure-infrastructure")
+
+    def test_guest_access_remains_exclusive(self):
+        self.implemented()
+        self.mock.state["switches"]["700"] = {"name": "VS700", "members": ["2:trunk/vlan=700"]}
+        with self.assertRaises(Error):
+            Adapter(self.payload, self.mock).attach(900, 2)
+
     def test_public_duplicate_ownership(self):
         self.implemented()
         self.router.write_text("vr ip add --id 901 --interface uplink --address 203.0.113.10/24\n")
@@ -243,6 +281,73 @@ class AdapterTests(unittest.TestCase):
             self.call("destroy-network")
         self.assertTrue((self.root / "network-42/desired.json").exists())
         self.assertIn("6", self.mock.state["switches"])
+
+    def test_firewall_revoke_after_shutdown_and_destroy(self):
+        self.public()
+        self.call("apply-fw-rules", {"fw_rules": self.snapshot()})
+        self.call("shutdown-network")
+        remaining = self.snapshot()
+        remaining["rules"] = [remaining["rules"][1]]
+        self.assertEqual(self.call("apply-fw-rules", {"fw_rules": remaining})["cleanup"],
+                         "verified-absent-tenant-firewall")
+        self.assertEqual(read(self.root / "network-42/desired.json", {})["firewall"], remaining)
+        empty = dict(remaining, rules=[])
+        self.call("apply-fw-rules", {"fw_rules": empty})
+        self.call("apply-fw-rules", {"fw_rules": empty})
+        self.call("restore-network")
+        self.assertEqual(self.mock.state["routers"]["900"]["egress"]["SW900"]["rules"], {})
+        self.call("destroy-network")
+        self.call("apply-fw-rules", {"fw_rules": empty})
+        self.assertFalse((self.root / "network-42/desired.json").exists())
+        self.assertEqual(set(self.mock.state["switches"]), {"6"})
+
+    def test_firewall_absent_vr_does_not_hide_new_rules_or_default_change(self):
+        self.public()
+        old = self.snapshot()
+        self.call("apply-fw-rules", {"fw_rules": old})
+        self.call("shutdown-network")
+        committed = (self.root / "network-42/desired.json").read_text()
+        for mutation in ({"rules": [dict(old["rules"][1], id=3)]},
+                         {"rules": [dict(old["rules"][1], destCidrs=["192.0.2.0/24"])]},
+                         {"default_egress_allow": True}):
+            with self.subTest(mutation=mutation), self.assertRaises(Error):
+                self.call("apply-fw-rules", {"fw_rules": dict(old, **mutation)})
+            self.assertEqual((self.root / "network-42/desired.json").read_text(), committed)
+        self.call("destroy-network")
+        with self.assertRaises(Error):
+            self.call("apply-fw-rules", {"fw_rules": old})
+
+    def test_firewall_empty_cleanup_keeps_other_network(self):
+        self.public()
+        other = copy.deepcopy(self.payload)
+        other["payload"].update(network_id="43", vlan="901", gateway="10.91.0.1", cidr="10.91.0.0/24")
+        self.call("implement-network", envelope=other)
+        before = copy.deepcopy(self.mock.state["routers"]["901"])
+        self.call("shutdown-network")
+        self.call("apply-fw-rules", {"fw_rules": dict(self.snapshot(), rules=[])})
+        self.assertEqual(self.mock.state["routers"]["901"], before)
+
+    def test_firewall_cleanup_rejects_transport_failure_and_residual_switch(self):
+        self.implemented()
+        empty = dict(self.snapshot(), rules=[])
+        self.mock.fail = lambda c: c.startswith("vr show")
+        with self.assertRaises(Error):
+            self.call("apply-fw-rules", {"fw_rules": empty})
+        self.mock.fail = None
+        self.call("shutdown-network")
+        self.mock.state["switches"]["900"] = {"name": "residual", "members": []}
+        with self.assertRaisesRegex(Error, "guest VS still exists"):
+            self.call("apply-fw-rules", {"fw_rules": empty})
+
+    def test_absent_firewall_cleanup_still_validates_payload_and_ownership(self):
+        self.implemented()
+        self.call("shutdown-network")
+        with self.assertRaises(Error):
+            self.call("apply-fw-rules", {"fw_rules": {"rules": []}})
+        with self.assertRaises(Error):
+            self.call("apply-fw-rules", {"fw_rules": dict(self.snapshot(), cidr="192.0.2.0/24", rules=[])})
+        with self.assertRaises(Error):
+            self.call("apply-fw-rules", {"network_id": "43", "fw_rules": dict(self.snapshot(), rules=[])})
 
     def test_release_ip_preserves_shared_wan_and_egress(self):
         self.public()

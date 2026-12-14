@@ -215,3 +215,41 @@ Production control socket remains /run/eswitch-management/control.sock.
 No CloudStack-owned rule changes were needed. At uptime138 seconds hw_hits=0,
 guest_egress checked=0 and CT promotions=0: hardware installation is verified,
 but packet-hit/allow/deny/PF regression validation awaits operator VM traffic.
+
+## Firewall cleanup replay and shared trunk fix (2026-11-07)
+
+Production logs showed network216 shutdown succeeded at19:06:42 UTC, followed
+by repeated apply-fw-rules failures (`ERR VR not found`). Network221 had the
+same absent-VR cleanup pattern. The old adapter always required a private RIF,
+even for an empty authoritative firewall snapshot after successful teardown.
+
+The adapter now validates the snapshot and network/VID ownership, queries the
+exact VR with optional-not-found handling, and verifies the matching guest VS
+is also absent. Empty snapshots or removal-only subsets of committed rules
+(same default for a nonempty snapshot) return verified-absent-tenant-firewall.
+Existing cache records receive the reduced desired snapshot; records removed
+by destroy are never recreated. Nonempty additions/changes require restore.
+Transport errors, malformed payloads and residual guest switches still fail.
+No new lifecycle metadata is needed for existing shutdown caches216/221.
+
+Infrastructure reconciliation previously treated every use of p0/VF0 outside
+VS6 as a conflict, blocking prepare-nic with VS700/VID700 present. It now permits
+validated disjoint trunk allow-lists while preserving VID6 exclusivity and
+guest access-port exclusivity. Member parsing preserves comma-separated VLAN
+intervals. Both WAN ports are checked before writes; an existing exact VS6
+membership does not hide another conflicting membership.
+
+Offline adapter suite:33/33 passed, including cleanup after shutdown/destroy,
+restore with reduced desired state, other-tenant preservation, transport/error
+handling, port ranges/lists, overlapping VID6 and access conflicts. The installed
+adapter passed read-only probes for216/221 and VS6/VS700 coexistence. Probes
+deny all control mutation commands and verified unchanged config/cache hashes.
+CloudStack UI retry remains necessary to complete its own database lifecycle.
+
+Installed helper SHA256:
+`101d4fde035dde2770c80b5833e99df8590e97bd3749de30f95a2091b66ed449`.
+Backup: `/var/backups/eswitch-management/wrapper-cleanup-20261107-VmiAfE`.
+Deployment used the existing DPU lock and atomic file replacement; shell entry
+point, DOCA image, runtime topology and caches were unchanged. No daemon restart
+was performed; production remained healthy, started2026-11-07T19:08:00 UTC,
+Docker restart count0. No DOCA API or hardware pipe implementation changed.

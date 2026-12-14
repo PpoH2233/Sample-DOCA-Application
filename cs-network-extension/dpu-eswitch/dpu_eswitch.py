@@ -88,6 +88,25 @@ def fields(line):
     return dict(re.findall(r"([\w-]+)=([^\s]+)", line))
 
 
+def trunk_vids(member):
+    """Return a validated trunk allow-list; access/unknown descriptors conflict."""
+    match = re.fullmatch(r"[0-9]+:trunk/vlan=([0-9,-]+)", member)
+    if not match:
+        return None
+    intervals = match[1].split(",")
+    check(1 <= len(intervals) <= 2, "Invalid trunk allow-list")
+    result = set()
+    for interval in intervals:
+        span = re.fullmatch(r"([0-9]+)(?:-([0-9]+))?", interval)
+        check(span, "Invalid trunk VLAN interval")
+        first = number(span[1], 1, 4094, "trunk VID")
+        last = number(span[2] or span[1], first, 4094, "trunk VID")
+        values = set(range(first, last + 1))
+        check(not result.intersection(values), "Overlapping trunk VLAN intervals")
+        result.update(values)
+    return result
+
+
 def audit(command, network_id, outcome):
     path = Path(os.environ.get("DPU_ESWITCH_LOG_FILE", "/var/log/cloudstack/extensions/dpu-eswitch/dpu-eswitch.log"))
     # Log callback identity/outcome only, never the payload/SSH credentials.
@@ -169,7 +188,8 @@ class Adapter:
         return int(parent[0]), vfs
 
     def switches(self):
-        return {int(v): [x for x in members.split(",") if x] for v, members in re.findall(
+        # A comma may separate VLAN intervals, not only member descriptors.
+        return {int(v): [x for x in re.split(r",(?=[0-9]+:)", members) if x] for v, members in re.findall(
             r"vs=(\d+)[^\n]*?ports=\[([^]]*)\]", self.ctl.run("vs show"))}
 
     def ensure_vs(self, vs):
@@ -178,12 +198,19 @@ class Adapter:
 
     def attach(self, vs, port, trunk=False):
         descriptor = f"{port}:trunk/vlan=6" if trunk else f"{port}:access"
+        attached = False
         for other, members in self.switches().items():
             for member in members:
                 if member.split(":")[0] == str(port):
                     if other == vs and member == descriptor:
-                        return
+                        attached = True
+                        continue
+                    vids = trunk_vids(member) if trunk and other != vs else None
+                    if vids is not None and 6 not in vids:
+                        continue
                     raise Error(f"Port {port} is owned by VS{other} ({member}); migration required")
+        if attached:
+            return
         self.ctl.run(f"vs port attach --id {vs} --port {port}" +
                      (" --mode trunk --vlan 6" if trunk else " --mode access"))
 
@@ -201,7 +228,10 @@ class Adapter:
             for vs, members in self.switches().items():
                 for member in members:
                     if member.split(":")[0] == str(port):
-                        check(vs == 6 and member == f"{port}:trunk/vlan=6", f"VS6 blocked by VS{vs}: {member}")
+                        vids = trunk_vids(member) if vs != 6 else None
+                        check((vs == 6 and member == f"{port}:trunk/vlan=6") or
+                              (vids is not None and 6 not in vids),
+                              f"VS6 blocked by VS{vs}: {member}")
         self.ensure_vs(6)
         self.attach(6, parent, True)
         self.attach(6, vfs[0], True)
@@ -369,6 +399,24 @@ class Adapter:
 
     def firewall(self, snapshot):
         default, compiled = self.compile_fw(snapshot)  # No writes until all rules validate.
+        if not self.vr(optional=True):
+            # Shutdown removes the VR/VS before CloudStack may replay revokes.
+            # Never recreate topology to clear rules. An empty snapshot, or a
+            # removal-only subset of committed rules, is safe when BOTH are
+            # absent. New rules/default changes on a nonempty policy require
+            # restore first; transport failures must still propagate.
+            check(self.v not in self.switches(), "VR missing but guest VS still exists; finish teardown or restore first")
+            if any(compiled.values()):
+                previous = self.cache.get("firewall")
+                check(previous is not None, "VR missing; cannot apply new firewall rules before restore")
+                old_default, old_compiled = self.compile_fw(previous)
+                check(default == old_default and all(
+                    set((rid, tuple(tokens)) for rid, tokens in compiled[direction]) <=
+                    set((rid, tuple(tokens)) for rid, tokens in old_compiled[direction])
+                    for direction in compiled),
+                    "VR missing; only firewall removals are allowed before restore")
+            self.cache["firewall"] = snapshot
+            return {"cleanup": "verified-absent-tenant-firewall"}
         check(self.rif(f"SW{self.v}"), "Private RIF missing")
         public = bool(self.rif("uplink"))
         check(public or not compiled["ingress"], "Public RIF missing")
@@ -630,7 +678,12 @@ class Adapter:
             elif command in ("prepare-nic", "release-nic"):
                 return self.nic(command == "release-nic")
             elif command == "apply-fw-rules":
-                self.firewall(self.p.get("fw_rules"))
+                outcome = self.firewall(self.p.get("fw_rules"))
+                if outcome:
+                    # Do not resurrect cache/VID ownership after destroy.
+                    if self.file.exists():
+                        write(self.file, self.cache)
+                    return outcome
             elif command in ("add-port-forward", "delete-port-forward"):
                 self.pf(command == "delete-port-forward")
             elif command in ("shutdown-network", "destroy-network"):

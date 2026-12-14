@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 import re
 import shlex
-from dpu_eswitch import Error, fields
+from dpu_eswitch import Error, fields, trunk_vids
 
 
 class Mock:
@@ -49,8 +49,13 @@ class Mock:
         elif tokens[:2] == ["vs", "port"]:
             member = opts["port"] + (":trunk/vlan=" + opts["vlan"] if opts.get("mode") == "trunk" else ":access")
             if tokens[2] == "attach":
-                if any(m.split(":")[0] == opts["port"] for s in switches.values() for m in s["members"]):
-                    raise Error("ERR port owned")
+                for other, switch in switches.items():
+                    for existing in switch["members"]:
+                        if existing.split(":")[0] != opts["port"]:
+                            continue
+                        wanted, current = trunk_vids(member), trunk_vids(existing)
+                        if other == v or wanted is None or current is None or wanted & current:
+                            raise Error("ERR port owned")
                 switches[v]["members"].append(member)
             else:
                 switches[v]["members"] = [m for m in switches[v]["members"] if m.split(":")[0] != opts["port"]]
